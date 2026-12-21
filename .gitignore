@@ -1,0 +1,14 @@
+# Personal desktop pet runtime config (contains local window title & monitor coordinates)
+pet/pet_config.json
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

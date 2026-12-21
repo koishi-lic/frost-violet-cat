@@ -1,0 +1,13 @@
+{
+  "name": "frost-violet-cat",
+  "displayName": "雪霁紫猫 (Frost & Violet Cat)",
+  "version": "2.0.0",
+  "description": "清雅护眼现代风双模式主题，自然衔接冬日冰蓝积雪，附带吉吉风细长像素暮紫小猫动态 SVG 壁纸与独立 Windows 互动桌宠（零客户端注入）。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Haochen Wang (koishi-lic)",
+    "url": "https://github.com/koishi-lic"
+  },
+  "homepage": "https://github.com/koishi-lic/frost-violet-cat",
+  "repository": "https://github.com/koishi-lic/frost-violet-cat"
+}

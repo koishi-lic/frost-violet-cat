@@ -1,0 +1,57 @@
+{
+  "id": "frost-violet-cat-dark",
+  "label": "雪霁紫猫",
+  "mode": "dark",
+  "seeds": {
+    "background": "#141923",
+    "foreground": "#DDE6F2",
+    "primary": "#74A8EA",
+    "primaryForeground": "#0F1622",
+    "codeForeground": "#C2ADF5",
+    "sidebar": "#10151E",
+    "card": "#1B2230",
+    "homeGlow": "#8A6FD126",
+    "border": "#94B2D81F",
+    "cardBorder": "#9BB8DE2B",
+    "link": "#85B8F5",
+    "success": "#5EC7A1",
+    "warning": "#E2B266",
+    "error": "#EE8195",
+    "sidebarStrong": "#0C1018",
+    "cardStrong": "#21293A",
+    "borderStrong": "#A3C0E43A",
+    "cardBorderStrong": "#AECAEF4C"
+  },
+  "syntax": {
+    "comment": "#8294AF",
+    "punctuation": "#92A4BD",
+    "property": "#88BBF5",
+    "deleted": "#EE8195",
+    "inserted": "#68CAA6",
+    "tag": "#88BBF5",
+    "constant": "#D2ADF5",
+    "number": "#E5B182",
+    "string": "#7ECDAC",
+    "attrName": "#C2ADF5",
+    "builtin": "#7EB6F0",
+    "operator": "#9FB2CB",
+    "variable": "#D7E2F0",
+    "attrValue": "#7ECDAC",
+    "keyword": "#C0A8F5",
+    "function": "#82B9F7",
+    "className": "#9CB9F7",
+    "regex": "#E3A77E"
+  },
+  "wallpapers": {
+    "home": {
+      "src": "assets/home-dark.svg",
+      "rendering": "auto",
+      "opacity": 1
+    },
+    "chat": {
+      "src": "assets/chat-dark.svg",
+      "rendering": "auto",
+      "opacity": 0.92
+    }
+  }
+}

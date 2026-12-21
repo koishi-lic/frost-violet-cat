@@ -121,6 +121,7 @@ SM_CYVIRTUALSCREEN = 79
 MONITOR_DEFAULTTONEAREST = 2
 GW_HWNDPREV = 3
 WS_EX_TOPMOST = 0x00000008
+WS_EX_LAYERED = 0x00080000
 HWND_TOP = ctypes.c_void_p(0)
 HWND_TOPMOST = ctypes.c_void_p(-1)
 HWND_NOTOPMOST = ctypes.c_void_p(-2)
@@ -244,13 +245,19 @@ def set_window_z_after(hwnd, insert_after):
     )
 
 
-def _is_normal_visible_window(hwnd):
+def _is_real_occluding_window(hwnd):
+    """
+    True if hwnd is a real opaque/visible third-party window that can genuinely cover AGY.
+    Skips minimized, invisible, DWM-cloaked UWP shells, click-through transparent overlays
+    (e.g., screen dimmers/HUDs), taskbar shells, and tiny tooltips.
+    """
     if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
         return False
     ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    if ex & WS_EX_TOPMOST:
+    # Skip click-through layered overlays (screen color filters, FPS counters, etc.)
+    if (ex & WS_EX_TRANSPARENT) and (ex & WS_EX_LAYERED):
         return False
-    # Ignore Windows 10/11 DWM-cloaked invisible background UWP/shell windows!
+    # Ignore Windows 10/11 DWM-cloaked invisible background UWP/shell windows
     if dwmapi is not None:
         cloaked = wt.DWORD(0)
         if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
@@ -259,42 +266,43 @@ def _is_normal_visible_window(hwnd):
     r = RECT()
     if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
         return False
-    return (r.right - r.left) > 10 and (r.bottom - r.top) > 10
+    if (r.right - r.left) < 48 or (r.bottom - r.top) < 40:
+        return False
+    cls_buf = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(hwnd, cls_buf, 64)
+    if cls_buf.value in (
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow", "NotifyIconOverflowWindow",
+    ):
+        return False
+    return (r.left, r.top, r.right, r.bottom)
 
 
-def find_window_immediately_above(target_hwnd, ignore_hwnds):
+def find_occluding_window_above(anchor_hwnd, target_rect, ignore_hwnds):
     """
-    Find the closest real visible non-topmost window directly above target_hwnd in Z-order.
-    Returns that HWND (e.g., Chrome/WeChat covering AGY), or None if target_hwnd is already at top.
+    Walk upward (GW_HWNDPREV) from anchor_hwnd to check whether ANY real visible third-party
+    window sitting above AGY overlaps target_rect=(x1, y1, x2, y2).
+    Returns the covering HWND (or None if target_rect on AGY is unobstructed!).
+    Note: Works seamlessly on multi-monitor setups — a browser on monitor 2 won't occlude AGY on monitor 1!
     """
-    cur = user32.GetWindow(target_hwnd, GW_HWNDPREV)
+    tx1, ty1, tx2, ty2 = target_rect
+    cur = user32.GetWindow(anchor_hwnd, GW_HWNDPREV)
     steps = 0
     while cur and steps < 500:
         steps += 1
-        if cur not in ignore_hwnds and _is_normal_visible_window(cur):
-            return cur
+        if cur not in ignore_hwnds:
+            wrect = _is_real_occluding_window(cur)
+            if wrect:
+                wl, wt_, wr, wb = wrect
+                # Slight 4px inset ignores invisible DWM drop-shadow borders around Windows 10/11 windows
+                ix1 = max(tx1 + 2, wl + 6)
+                iy1 = max(ty1 + 2, wt_ + 4)
+                ix2 = min(tx2 - 2, wr - 6)
+                iy2 = min(ty2 - 2, wb - 6)
+                if ix2 > ix1 and iy2 > iy1:
+                    return cur
         cur = user32.GetWindow(cur, GW_HWNDPREV)
     return None
-
-
-def is_pet_chain_immediately_above(anchor_hwnd, chain_top_to_bottom):
-    """
-    True iff walking upward (GW_HWNDPREV) from anchor_hwnd visits every window in
-    reversed(chain_top_to_bottom) consecutively with no third-party visible window in between.
-    """
-    expected = list(reversed(chain_top_to_bottom))
-    idx = 0
-    cur = user32.GetWindow(anchor_hwnd, GW_HWNDPREV)
-    steps = 0
-    while cur and steps < 250 and idx < len(expected):
-        steps += 1
-        if cur == expected[idx]:
-            idx += 1
-        elif _is_normal_visible_window(cur):
-            # Another real visible window sits between anchor_hwnd and our pet chain (or wrong order)
-            return False
-        cur = user32.GetWindow(cur, GW_HWNDPREV)
-    return idx == len(expected)
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -1105,7 +1113,8 @@ class VioletCatPet:
         self._last_rect_change_at = 0.0
         self.last_visual_poll = 0.0
         self.last_z_poll = 0.0
-        self._topmost_mode = None      # True = free desktop topmost, False = bound to AGY window Z-layer!
+        self._cat_z_state = None       # ("TOP", None) or ("OCC", occluder_hwnd)
+        self._bed_z_state = None       # ("TOP", None) or ("OCC", occluder_hwnd)
         self.hidden_for_minimize = False
         self._init_position()
 
@@ -1551,62 +1560,110 @@ class VioletCatPet:
         )
 
     def _apply_layer_mode(self):
-        """
-        When bound to AGY window -> non-topmost so other apps covering AGY naturally cover the pet & bed!
-        When unbound (free desktop mode) -> topmost so pet stays visible on desktop.
-        """
-        want_topmost = not self._is_bound_to_anchor_layer()
-        if want_topmost == self._topmost_mode:
-            return
-        self._topmost_mode = want_topmost
-        for w, h in [
-            (self.root, self.hwnd),
-            (self.bed_win, self.bed_hwnd),
-            (self.ghost_wins[0], self.ghost_hwnds[0]),
-            (self.ghost_wins[1], self.ghost_hwnds[1]),
-        ]:
-            try:
-                w.wm_attributes("-topmost", want_topmost)
-            except Exception:
-                pass
-            set_window_z_after(h, HWND_TOPMOST if want_topmost else HWND_NOTOPMOST)
+        """Reset cached Z-states so next _sync_z_order applies fresh layer rules."""
+        self._cat_z_state = None
+        self._bed_z_state = None
 
-    def _active_pet_chain(self):
-        if self.ghosts_visible:
-            return [self.hwnd, self.ghost_hwnds[0], self.ghost_hwnds[1], self.bed_hwnd]
-        return [self.hwnd, self.bed_hwnd]
+    def _get_cat_screen_rect(self):
+        # Tight bounding box around the actual visible cat pixels (not empty transparent margin!)
+        cx = int(round(self.cat_x))
+        cy = int(round(self.cat_y))
+        s = self.renderer.scale
+        half_w = int(round(13 * s))
+        h = int(round((22 if self.state == "SLEEP" else 36) * s))
+        return (cx - half_w, cy - h, cx + half_w, cy)
+
+    def _get_bed_screen_rect(self):
+        bx, by = self._get_bed_pos()
+        wx = int(round(bx - self.renderer.bed_anchor_px_x))
+        wy = int(round(by - self.renderer.bed_anchor_px_y))
+        return (wx, wy, wx + self.renderer.bed_win_w, wy + self.renderer.bed_win_h)
+
+    def _place_hwnd_below_occluder(self, hwnd, occ_hwnd):
+        """Drop a topmost pet window to non-topmost and tuck it cleanly behind occ_hwnd."""
+        set_window_z_after(hwnd, HWND_NOTOPMOST)
+        occ_ex = user32.GetWindowLongW(occ_hwnd, GWL_EXSTYLE)
+        if not (occ_ex & WS_EX_TOPMOST):
+            set_window_z_after(hwnd, occ_hwnd)
 
     def _sync_z_order(self, now, force=False):
         """
-        Keep cat & bed locked strictly to AGY's Z-layer:
-          - Always right ABOVE AGY (never hidden behind AGY)
-          - Always BELOW any other app window that sits above AGY (never floats over browser/WeChat/video!)
-          - Zero SetWindowPos calls when chain is already properly sandwiched (zero flicker!).
+        Cross-process rock-solid AGY layer binding:
+          - Unobstructed on AGY (including when clicking/typing inside AGY!) -> HWND_TOPMOST
+            so Win32's foreground lock can NEVER push our cross-process pet behind AGY!
+          - Occluded by ANY other visible window sitting above AGY -> immediately drops to
+            HWND_NOTOPMOST behind that covering window so pet & bed NEVER float over Chrome/WeChat/etc.!
+          - Multi-monitor smart: a window on Monitor 2 does NOT hide the pet on Monitor 1!
+          - Zero redundant SetWindowPos calls when state is unchanged -> zero flicker!
         """
         if self.hidden_for_minimize:
             return
-        if (not force) and (now - self.last_z_poll < 0.06):
+        if (not force) and (now - self.last_z_poll < 0.05):
             return
         self.last_z_poll = now
 
-        self._apply_layer_mode()
-        chain = self._active_pet_chain()
+        ignore = {self.hwnd, self.bed_hwnd, *self.ghost_hwnds}
+        bound = self._is_bound_to_anchor_layer()
 
-        if self._is_bound_to_anchor_layer():
-            if self.dragging or self.bed_dragging:
-                return
-            if not force and is_pet_chain_immediately_above(self.anchor_hwnd, chain):
-                return
-            ignore = {self.hwnd, self.bed_hwnd, *self.ghost_hwnds}
-            above = find_window_immediately_above(self.anchor_hwnd, ignore)
-            top_anchor = above if above else HWND_TOP
-            set_window_z_after(chain[0], top_anchor)
-            for prev_h, cur_h in zip(chain, chain[1:]):
-                set_window_z_after(cur_h, prev_h)
-        elif force:
-            set_window_z_after(chain[0], HWND_TOPMOST)
-            for prev_h, cur_h in zip(chain, chain[1:]):
-                set_window_z_after(cur_h, prev_h)
+        if bound:
+            occ_cat = None if self.dragging else find_occluding_window_above(
+                self.anchor_hwnd, self._get_cat_screen_rect(), ignore
+            )
+            occ_bed = None if self.bed_dragging else find_occluding_window_above(
+                self.anchor_hwnd, self._get_bed_screen_rect(), ignore
+            )
+            want_cat = ("TOP", None) if occ_cat is None else ("OCC", occ_cat)
+            want_bed = ("TOP", None) if occ_bed is None else ("OCC", occ_bed)
+        else:
+            want_cat = ("TOP", None)
+            want_bed = ("TOP", None)
+
+        cat_changed = force or (want_cat != self._cat_z_state)
+        bed_changed = force or (want_bed != self._bed_z_state)
+
+        # Also verify our non-topmost occluded window didn't get popped above its occluder
+        if (not cat_changed) and want_cat[0] == "TOP":
+            if not (user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST):
+                cat_changed = True
+        if (not bed_changed) and want_bed[0] == "TOP":
+            if not (user32.GetWindowLongW(self.bed_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST):
+                bed_changed = True
+
+        if not cat_changed and not bed_changed:
+            return
+
+        # Apply Cat Z-state first
+        if cat_changed:
+            self._cat_z_state = want_cat
+            if want_cat[0] == "TOP":
+                set_window_z_after(self.hwnd, HWND_TOPMOST)
+            else:
+                self._place_hwnd_below_occluder(self.hwnd, want_cat[1])
+            # Re-seat ghosts directly below cat if currently dashing
+            if self.ghosts_visible:
+                if want_cat[0] == "TOP":
+                    set_window_z_after(self.ghost_hwnds[0], self.hwnd)
+                    set_window_z_after(self.ghost_hwnds[1], self.ghost_hwnds[0])
+                else:
+                    self._place_hwnd_below_occluder(self.ghost_hwnds[0], want_cat[1])
+                    self._place_hwnd_below_occluder(self.ghost_hwnds[1], want_cat[1])
+
+        # Apply Bed Z-state — always strictly below Cat whenever both share the same Z-band!
+        if bed_changed or (cat_changed and want_bed == want_cat):
+            self._bed_z_state = want_bed
+            if want_bed[0] == "TOP":
+                if want_cat[0] == "TOP":
+                    below_h = self.ghost_hwnds[1] if self.ghosts_visible else self.hwnd
+                    set_window_z_after(self.bed_hwnd, HWND_TOPMOST)
+                    set_window_z_after(self.bed_hwnd, below_h)
+                else:
+                    set_window_z_after(self.bed_hwnd, HWND_TOPMOST)
+            else:
+                if want_cat[0] == "OCC" and want_cat[1] == want_bed[1]:
+                    set_window_z_after(self.bed_hwnd, HWND_NOTOPMOST)
+                    set_window_z_after(self.bed_hwnd, self.hwnd)
+                else:
+                    self._place_hwnd_below_occluder(self.bed_hwnd, want_bed[1])
 
     def _set_all_windows_hidden(self, hidden):
         if hidden == self.hidden_for_minimize:
@@ -2157,6 +2214,7 @@ class VioletCatPet:
         self.bed_drag_press = (cx, cy)
         bx, by = self._get_bed_pos()
         self.bed_drag_offset = (bx - cx, by - cy)
+        self._sync_z_order(time.perf_counter(), force=True)
 
     def _on_bed_left_drag(self, event):
         if not self.bed_mouse_down:
@@ -2651,8 +2709,9 @@ class VioletCatPet:
         if (not force) and geom == self._last_bed_geom:
             return
         self._last_bed_geom = geom
-        # Place bed atomically directly BELOW main cat window (never flashes over the cat or jumps topmost!)
-        move_window_win32(self.bed_hwnd, *geom, insert_after=self.hwnd)
+        # Only bind directly below cat if both share the same Z-band; otherwise move without touching Z!
+        same_band = (self._cat_z_state is not None and self._cat_z_state == self._bed_z_state)
+        move_window_win32(self.bed_hwnd, *geom, insert_after=(self.hwnd if same_band else None))
 
     def _render_bed_frame(self, now, force=False):
         squished = now < self.bed_squish_until
@@ -2669,10 +2728,8 @@ class VioletCatPet:
         if (not force) and geom == self._last_cat_geom:
             return
         self._last_cat_geom = geom
-        if force and not self._is_bound_to_anchor_layer():
-            move_window_win32(self.hwnd, *geom, insert_after=HWND_TOPMOST)
-        else:
-            move_window_win32(self.hwnd, *geom, insert_after=None)
+        # Pure position update (SWP_NOZORDER) — _sync_z_order owns all Z-layer transitions!
+        move_window_win32(self.hwnd, *geom, insert_after=None)
 
     def _render_current_frame(self):
         now = time.perf_counter()

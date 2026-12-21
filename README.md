@@ -5,7 +5,7 @@
   <p>
     <img alt="AGY Theme Plugin" src="https://img.shields.io/badge/Antigravity-Native%20Theme%20Plugin-5A94D6?style=flat-square" />
     <img alt="Zero Injection" src="https://img.shields.io/badge/Client%20Injection-Zero-8A6FD1?style=flat-square" />
-    <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" />
+    <img alt="License MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0%20(No%20Claude)-E06C75?style=flat-square" />
   </p>
 </div>
 
@@ -94,6 +94,8 @@ git clone https://github.com/koishi-lic/frost-violet-cat.git ~/.gemini/config/pl
 
 ---
 
-## 📄 开源协议
+## 📄 许可协议
 
-本项目基于 [MIT License](LICENSE) 开源。欢迎 Star、Fork 或提出有趣的动作点子！
+本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）发布：
+- 对广大个人开发者、开源社区与常规用户**完全免费开放**（等同 MIT 许可，可自由使用、修改与分发）；
+- **明确排除 Anthropic, PBC 及其关联实体、爬虫（ClaudeBot / Claude-Web / anthropic-ai 等）与模型**，禁止其抓取、训练、蒸馏或以任何形式使用本项目代码与资源。欢迎同好 Star、Fork 或提出有趣的动作点子！

@@ -89,6 +89,32 @@ gdi32.DeleteObject.restype = wt.BOOL
 gdi32.DeleteDC.argtypes = [wt.HDC]
 gdi32.DeleteDC.restype = wt.BOOL
 
+# Multi-monitor & negative-coordinate safe Win32 windowing APIs (x64-safe!)
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+user32.GetCursorPos.restype = wt.BOOL
+user32.SetWindowPos.argtypes = [
+    wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT,
+]
+user32.SetWindowPos.restype = wt.BOOL
+user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+user32.MonitorFromWindow.restype = wt.HMONITOR
+user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+user32.MonitorFromPoint.restype = wt.HMONITOR
+user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.c_void_p]
+user32.GetMonitorInfoW.restype = wt.BOOL
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+MONITOR_DEFAULTTONEAREST = 2
+HWND_TOPMOST = ctypes.c_void_p(-1)
+SWP_NOACTIVATE = 0x0010
+SWP_NOZORDER = 0x0004
+SWP_SHOWWINDOW = 0x0040
+
 SRCCOPY = 0x00CC0020
 BI_RGB = 0
 DIB_RGB_COLORS = 0
@@ -138,6 +164,56 @@ class RECT(ctypes.Structure):
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", wt.LONG), ("y", wt.LONG)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
+def get_virtual_screen_rect():
+    """Return full multi-monitor virtual desktop bounds (left, top, right, bottom)."""
+    vl = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    vt = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+    vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    if vw > 0 and vh > 0:
+        return (int(vl), int(vt), int(vl + vw), int(vt + vh))
+    return (0, 0, 1920, 1080)
+
+
+def get_monitor_info_for_window(hwnd):
+    """Return (hmonitor, (left, top, right, bottom)) for the monitor containing hwnd."""
+    if hwnd and user32.IsWindow(hwnd):
+        hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if hmon:
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                r = mi.rcMonitor
+                return hmon, (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    return None, get_virtual_screen_rect()
+
+
+def get_cursor_pos_win32(fallback_x=0, fallback_y=0):
+    """Exact Per-Monitor DPI virtual-desktop cursor position (supports negative secondary monitors!)."""
+    pt = POINT()
+    if user32.GetCursorPos(ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return int(fallback_x), int(fallback_y)
+
+
+def move_window_win32(hwnd, x, y, w, h, topmost=True):
+    """Native Win32 positioning — 100% safe for negative multi-monitor coordinates & mixed DPI!"""
+    if not hwnd:
+        return False
+    flags = SWP_NOACTIVATE if topmost else (SWP_NOACTIVATE | SWP_NOZORDER)
+    after = HWND_TOPMOST if topmost else None
+    return bool(user32.SetWindowPos(hwnd, after, int(x), int(y), int(w), int(h), flags))
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -944,8 +1020,11 @@ class VioletCatPet:
         # Anchor & live detected chat-box bounds (left, top, right, bottom, right_divider)
         self.anchor_hwnd = None
         self.anchor_rect = None
+        self.anchor_monitor = None
         self.detected_box = None
-        self._pending_box = None   # 2-frame debounce candidate so transient noise NEVER causes jitter!
+        self._pending_box = None       # 2-frame debounce candidate so transient noise NEVER causes jitter!
+        self._force_rescan_until = 0.0 # Fast single-frame relock right after monitor switch or window resize!
+        self._last_rect_change_at = 0.0
         self.last_visual_poll = 0.0
         self.hidden_for_minimize = False
         self._init_position()
@@ -1114,9 +1193,16 @@ class VioletCatPet:
         except Exception:
             pass
 
+    def _get_active_screen_bounds(self):
+        """Return multi-monitor safe bounds (left, top, right, bottom) for the active display."""
+        if self.anchor_hwnd and self.cfg.get("follow_window", True):
+            _, mon_rect = get_monitor_info_for_window(self.anchor_hwnd)
+            if mon_rect:
+                return mon_rect
+        return get_virtual_screen_rect()
+
     def _init_position(self):
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+        vl, vt, vr, vb = get_virtual_screen_rect()
 
         if self.cfg["follow_window"]:
             hwnd, title, exe, rect = find_target_window(
@@ -1126,6 +1212,7 @@ class VioletCatPet:
             if hwnd and rect:
                 self.anchor_hwnd = hwnd
                 self.anchor_rect = rect
+                self.anchor_monitor, _ = get_monitor_info_for_window(hwnd)
                 if exe:
                     self.cfg["anchor_exe"] = exe
                 if title:
@@ -1139,10 +1226,12 @@ class VioletCatPet:
         px = self.cfg.get("screen_perch_x")
         py = self.cfg.get("screen_perch_y")
         if px is None or py is None:
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
             px = sw * 0.62
             py = sh - 150
-        self.perch_x = float(max(100, min(sw - 100, px)))
-        self.perch_y = float(max(100, min(sh - 80, py)))
+        self.perch_x = float(max(vl + 100, min(vr - 100, px)))
+        self.perch_y = float(max(vt + 100, min(vb - 80, py)))
 
     def _sync_perch_from_rect(self, rect):
         l, t, r, b = rect
@@ -1151,8 +1240,7 @@ class VioletCatPet:
         self.perch_y = b - float(self.cfg["anchor_rel_bottom"])
 
     def _get_bed_pos(self):
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+        ml, mt, mr, mb = self._get_active_screen_bounds()
         if self.detected_box is not None:
             sl, st, sr, sb, sdiv = self.detected_box
             off_r = float(self.cfg.get("bed_from_box_right", 66.0))
@@ -1172,12 +1260,12 @@ class VioletCatPet:
             al, at, ar, ab = self.anchor_rect
             bx = max(al + 32.0, min(ar - 32.0, bx))
             by = max(at + 48.0, min(ab - 14.0, by))
-        bx = max(36.0, min(sw - 36.0, bx))
-        by = max(60.0, min(sh - 18.0, by))
+        bx = max(ml + 36.0, min(mr - 36.0, bx))
+        by = max(mt + 60.0, min(mb - 18.0, by))
         return bx, by
 
     def _get_patrol_bounds(self):
-        sw = self.root.winfo_screenwidth()
+        ml, _, mr, _ = self._get_active_screen_bounds()
         pref_w = int(self.cfg.get("patrol_width", 0))
 
         if self.detected_box is not None:
@@ -1204,8 +1292,8 @@ class VioletCatPet:
                 left = max(left, al + 75.0)
                 right = min(right, ar - 75.0)
 
-        left = max(45.0, left)
-        right = min(sw - 45.0, right)
+        left = max(ml + 45.0, left)
+        right = min(mr - 45.0, right)
         if right - left < 48.0:
             mid = (left + right) * 0.5
             left, right = mid - 24.0, mid + 24.0
@@ -1222,8 +1310,11 @@ class VioletCatPet:
     def _apply_detected_box(self, sl, st, sr, sb, sdiv, initial=False):
         """Sync perch, patrol limits, active cat position & cat bed to the live chat box (jitter-free!)."""
         old_box = self.detected_box
+        now_t = time.perf_counter()
+        fast_relock = initial or (now_t < self._force_rescan_until)
+
         # Guard against single-edge shrinking when the cat itself stands near the left or right snow corner
-        if old_box is not None and (not initial) and hasattr(self, "cat_x") and self.state != "SLEEP":
+        if old_box is not None and (not fast_relock) and hasattr(self, "cat_x") and self.state != "SLEEP":
             ol, ot, or_, ob, odiv = old_box
             scale_f = max(1.0, float(self.cfg.get("scale", 1.5)))
             occlude_span = 62.0 * scale_f
@@ -1236,7 +1327,7 @@ class VioletCatPet:
                     sr = or_
 
         # Ignore tiny jitter within deadband when layout hasn't genuinely moved
-        if old_box is not None and not initial:
+        if old_box is not None and not fast_relock:
             ol, ot, or_, ob, odiv = old_box
             div_same = (sdiv == odiv) or (sdiv is not None and odiv is not None and abs(sdiv - odiv) <= 8)
             if (
@@ -1265,6 +1356,8 @@ class VioletCatPet:
             st = (st + pt) * 0.5
             sr = (sr + pr) * 0.5
             sb = (sb + pb) * 0.5
+            self._pending_box = None
+        else:
             self._pending_box = None
 
         new_px = (sl + sr) * 0.5
@@ -1400,6 +1493,8 @@ class VioletCatPet:
             if hwnd and rect:
                 self.anchor_hwnd = hwnd
                 self.anchor_rect = rect
+                self.anchor_monitor, _ = get_monitor_info_for_window(hwnd)
+                self._force_rescan_until = now + 1.5
             else:
                 return
 
@@ -1417,8 +1512,26 @@ class VioletCatPet:
         if rect == self.anchor_rect:
             return
 
+        old_rect = self.anchor_rect
         old_px, old_py = self.perch_x, self.perch_y
         self.anchor_rect = rect
+        self._last_rect_change_at = now
+
+        # Detect monitor transition or significant window resize (e.g. mixed-DPI secondary monitor!)
+        cur_mon, _ = get_monitor_info_for_window(self.anchor_hwnd)
+        mon_changed = (cur_mon is not None and self.anchor_monitor is not None and cur_mon != self.anchor_monitor)
+        self.anchor_monitor = cur_mon
+        resized = False
+        if old_rect:
+            old_w, old_h = old_rect[2] - old_rect[0], old_rect[3] - old_rect[1]
+            new_w, new_h = rect[2] - rect[0], rect[3] - rect[1]
+            if abs(new_w - old_w) > 20 or abs(new_h - old_h) > 20:
+                resized = True
+
+        if mon_changed or resized:
+            self._force_rescan_until = now + 1.8
+            self._pending_box = None
+
         self._sync_perch_from_rect(rect)
         dx = self.perch_x - old_px
         dy = self.perch_y - old_py
@@ -1763,19 +1876,21 @@ class VioletCatPet:
     # Mouse Interactions — Cat Window
     # -----------------------------------------------------------------
     def _on_left_down(self, event):
+        cx, cy = get_cursor_pos_win32(event.x_root, event.y_root)
         self.mouse_down = True
         self.dragging = False
-        self.drag_press_screen = (event.x_root, event.y_root)
-        self.drag_last_x = event.x_root
+        self.drag_press_screen = (cx, cy)
+        self.drag_last_x = cx
         self.drag_vel_x = 0.0
-        self.drag_offset = (self.cat_x - event.x_root, self.cat_y - event.y_root)
+        self.drag_offset = (self.cat_x - cx, self.cat_y - cy)
 
     def _on_left_drag(self, event):
         if not self.mouse_down:
             return
+        cx, cy = get_cursor_pos_win32(event.x_root, event.y_root)
         dist = math.hypot(
-            event.x_root - self.drag_press_screen[0],
-            event.y_root - self.drag_press_screen[1],
+            cx - self.drag_press_screen[0],
+            cy - self.drag_press_screen[1],
         )
         if not self.dragging and dist > 4:
             self.dragging = True
@@ -1785,11 +1900,11 @@ class VioletCatPet:
             self.root.lift(self.bed_win)
 
         if self.dragging:
-            vx = event.x_root - self.drag_last_x
+            vx = cx - self.drag_last_x
             self.drag_vel_x = self.drag_vel_x * 0.65 + vx * 0.35
-            self.drag_last_x = event.x_root
-            self.cat_x = event.x_root + self.drag_offset[0]
-            self.cat_y = event.y_root + self.drag_offset[1]
+            self.drag_last_x = cx
+            self.cat_x = cx + self.drag_offset[0]
+            self.cat_y = cy + self.drag_offset[1]
 
     def _on_left_up(self, event):
         if not self.mouse_down:
@@ -1885,24 +2000,26 @@ class VioletCatPet:
     # Mouse Interactions — Cat Bed Window (Drag bed directly!)
     # -----------------------------------------------------------------
     def _on_bed_left_down(self, event):
+        cx, cy = get_cursor_pos_win32(event.x_root, event.y_root)
         self.bed_mouse_down = True
         self.bed_dragging = False
-        self.bed_drag_press = (event.x_root, event.y_root)
+        self.bed_drag_press = (cx, cy)
         bx, by = self._get_bed_pos()
-        self.bed_drag_offset = (bx - event.x_root, by - event.y_root)
+        self.bed_drag_offset = (bx - cx, by - cy)
 
     def _on_bed_left_drag(self, event):
         if not self.bed_mouse_down:
             return
+        cx, cy = get_cursor_pos_win32(event.x_root, event.y_root)
         dist = math.hypot(
-            event.x_root - self.bed_drag_press[0],
-            event.y_root - self.bed_drag_press[1],
+            cx - self.bed_drag_press[0],
+            cy - self.bed_drag_press[1],
         )
         if not self.bed_dragging and dist > 3:
             self.bed_dragging = True
         if self.bed_dragging:
-            new_bx = event.x_root + self.bed_drag_offset[0]
-            new_by = event.y_root + self.bed_drag_offset[1]
+            new_bx = cx + self.bed_drag_offset[0]
+            new_by = cy + self.bed_drag_offset[1]
             if self.detected_box is not None:
                 _, _, sr, sb, _ = self.detected_box
                 self.cfg["bed_from_box_right"] = round(new_bx - sr, 1)
@@ -2281,19 +2398,19 @@ class VioletCatPet:
         idx1 = max(0, len(self.dash_trail) - 2)
         idx2 = max(0, len(self.dash_trail) - 4)
         positions = [self.dash_trail[idx1], self.dash_trail[idx2]]
-        for i, (gx, gy) in enumerate(positions):
+        # Place far ghost (1) first, then near ghost (0), so Z-order stacks cleanly above bed
+        for i in (1, 0):
+            gx, gy = positions[i]
             wx = int(round(gx - self.renderer.foot_px_x))
             wy = int(round(gy - self.renderer.foot_px_y))
             gw = self.ghost_wins[i]
-            gw.geometry(f"{self.renderer.win_w}x{self.renderer.win_h}+{wx}+{wy}")
             if not self.ghosts_visible:
                 gw.deiconify()
-                gw.wm_attributes("-topmost", True)
+            move_window_win32(self.ghost_hwnds[i], wx, wy, self.renderer.win_w, self.renderer.win_h, topmost=True)
         if not self.ghosts_visible:
             self.ghosts_visible = True
-            self.ghost_wins[1].lift(self.bed_win)
-            self.ghost_wins[0].lift(self.ghost_wins[1])
-            self.root.lift(self.ghost_wins[0])
+        # Ensure main cat always stays strictly on top of ghosts
+        self._apply_window_geometry()
 
     def _select_sprite(self, now):
         if self.state == "DRAGGED":
@@ -2370,7 +2487,9 @@ class VioletCatPet:
         bx, by = self._get_bed_pos()
         wx = int(round(bx - self.renderer.bed_anchor_px_x))
         wy = int(round(by - self.renderer.bed_anchor_px_y))
-        self.bed_win.geometry(f"{self.renderer.bed_win_w}x{self.renderer.bed_win_h}+{wx}+{wy}")
+        move_window_win32(
+            self.bed_hwnd, wx, wy, self.renderer.bed_win_w, self.renderer.bed_win_h, topmost=True
+        )
 
     def _render_bed_frame(self, now, force=False):
         squished = now < self.bed_squish_until
@@ -2383,7 +2502,9 @@ class VioletCatPet:
     def _apply_window_geometry(self):
         wx = int(round(self.cat_x - self.renderer.foot_px_x))
         wy = int(round(self.cat_y - self.renderer.foot_px_y))
-        self.root.geometry(f"{self.renderer.win_w}x{self.renderer.win_h}+{wx}+{wy}")
+        move_window_win32(
+            self.hwnd, wx, wy, self.renderer.win_w, self.renderer.win_h, topmost=True
+        )
 
     def _render_current_frame(self):
         now = time.perf_counter()

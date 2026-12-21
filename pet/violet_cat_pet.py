@@ -207,13 +207,18 @@ def get_cursor_pos_win32(fallback_x=0, fallback_y=0):
     return int(fallback_x), int(fallback_y)
 
 
-def move_window_win32(hwnd, x, y, w, h, topmost=True):
-    """Native Win32 positioning — 100% safe for negative multi-monitor coordinates & mixed DPI!"""
+def move_window_win32(hwnd, x, y, w, h, insert_after=None):
+    """
+    Native Win32 positioning — 100% safe for negative multi-monitor coordinates & mixed DPI.
+    - insert_after=None: move/resize WITHOUT touching Z-order (zero flicker!).
+    - insert_after=HWND_TOPMOST: place topmost.
+    - insert_after=other_hwnd: place atomically directly BELOW other_hwnd (never overlaps above it!).
+    """
     if not hwnd:
         return False
-    flags = SWP_NOACTIVATE if topmost else (SWP_NOACTIVATE | SWP_NOZORDER)
-    after = HWND_TOPMOST if topmost else None
-    return bool(user32.SetWindowPos(hwnd, after, int(x), int(y), int(w), int(h), flags))
+    if insert_after is None:
+        return bool(user32.SetWindowPos(hwnd, None, int(x), int(y), int(w), int(h), SWP_NOACTIVATE | SWP_NOZORDER))
+    return bool(user32.SetWindowPos(hwnd, insert_after, int(x), int(y), int(w), int(h), SWP_NOACTIVATE))
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -1154,18 +1159,19 @@ class VioletCatPet:
         self.bed_label.bind("<ButtonRelease-1>", self._on_bed_left_up)
         self.bed_label.bind("<ButtonPress-3>", self._on_right_click)
 
-        # Keep references to active Tk PhotoImages
+        # Keep references to active Tk PhotoImages & last native Win32 geometries (zero flicker!)
         self._current_tk_img = None
         self._current_bed_img = None
         self._last_bed_squished = None
+        self._last_cat_geom = None
+        self._last_bed_geom = None
         self._last_tick = time.perf_counter()
 
         self._build_menu()
-        self._apply_bed_geometry()
         self._render_bed_frame(now, force=True)
-        self._apply_window_geometry()
         self._render_current_frame()
-        self.root.lift(self.bed_win)
+        self._apply_window_geometry(force=True)
+        self._apply_bed_geometry(force=True)
         self._tick()
 
     # -----------------------------------------------------------------
@@ -1470,10 +1476,11 @@ class VioletCatPet:
             self._hide_ghosts()
         else:
             self.bed_win.deiconify()
-            self.bed_win.wm_attributes("-topmost", True)
             self.root.deiconify()
-            self.root.wm_attributes("-topmost", True)
-            self.root.lift(self.bed_win)
+            self._last_cat_geom = None
+            self._last_bed_geom = None
+            self._apply_window_geometry(force=True)
+            self._apply_bed_geometry(force=True)
 
     def _poll_anchor_window(self, now):
         if not self.cfg["follow_window"]:
@@ -1853,7 +1860,8 @@ class VioletCatPet:
         self.sleep_self_dur = random.uniform(14.0, 26.0)
         bx, by = self._get_bed_pos()
         self.cat_x, self.cat_y = bx, by
-        self.root.lift(self.bed_win)
+        self._apply_window_geometry(force=True)
+        self._apply_bed_geometry(force=True)
 
     # -----------------------------------------------------------------
     # Particle Spawners
@@ -2029,8 +2037,8 @@ class VioletCatPet:
             bx, by = self._get_bed_pos()
             if self.state in ("SLEEP", "WAKE_PEEK"):
                 self.cat_x, self.cat_y = bx, by
-            self._apply_bed_geometry()
-            self.root.lift(self.bed_win)
+                self._apply_window_geometry(force=True)
+            self._apply_bed_geometry(force=True)
 
     def _on_bed_left_up(self, event):
         if not self.bed_mouse_down:
@@ -2041,10 +2049,13 @@ class VioletCatPet:
             self.bed_dragging = False
             self.bed_squish_until = now + 0.14
             self._save_config()
-            self.root.lift(self.bed_win)
+            self._apply_window_geometry(force=True)
+            self._apply_bed_geometry(force=True)
         else:
             # Gentle tap on the cat bed gives a cute soft squish bounce!
             self.bed_squish_until = now + 0.16
+            self._apply_window_geometry(force=True)
+            self._apply_bed_geometry(force=True)
 
     # -----------------------------------------------------------------
     # Context Menu
@@ -2195,9 +2206,12 @@ class VioletCatPet:
             self.detected_box = None
         self.renderer.configure(mode=self.cfg["mode"], scale=self.cfg["scale"])
         self._last_bed_squished = None
+        self._last_cat_geom = None
+        self._last_bed_geom = None
         self._save_config()
-        self._apply_bed_geometry()
         self._render_bed_frame(time.perf_counter(), force=True)
+        self._apply_window_geometry(force=True)
+        self._apply_bed_geometry(force=True)
 
     def _cmd_quit(self):
         self._save_config()
@@ -2398,19 +2412,19 @@ class VioletCatPet:
         idx1 = max(0, len(self.dash_trail) - 2)
         idx2 = max(0, len(self.dash_trail) - 4)
         positions = [self.dash_trail[idx1], self.dash_trail[idx2]]
-        # Place far ghost (1) first, then near ghost (0), so Z-order stacks cleanly above bed
-        for i in (1, 0):
+        # Atomic Z-order: main cat (topmost) -> ghost 0 (below cat) -> ghost 1 (below ghost 0) -> bed
+        self._apply_window_geometry(force=not self.ghosts_visible)
+        for i in (0, 1):
             gx, gy = positions[i]
             wx = int(round(gx - self.renderer.foot_px_x))
             wy = int(round(gy - self.renderer.foot_px_y))
             gw = self.ghost_wins[i]
             if not self.ghosts_visible:
                 gw.deiconify()
-            move_window_win32(self.ghost_hwnds[i], wx, wy, self.renderer.win_w, self.renderer.win_h, topmost=True)
+            below_hwnd = self.hwnd if i == 0 else self.ghost_hwnds[0]
+            move_window_win32(self.ghost_hwnds[i], wx, wy, self.renderer.win_w, self.renderer.win_h, insert_after=below_hwnd)
         if not self.ghosts_visible:
             self.ghosts_visible = True
-        # Ensure main cat always stays strictly on top of ghosts
-        self._apply_window_geometry()
 
     def _select_sprite(self, now):
         if self.state == "DRAGGED":
@@ -2483,13 +2497,16 @@ class VioletCatPet:
 
         return ("sit_fallback", [sp.SIT_TAIL_MID, sp.SIT_BODY, sp.SIT_EAR_NORMAL, sp.SIT_EYES_OPEN], False)
 
-    def _apply_bed_geometry(self):
+    def _apply_bed_geometry(self, force=False):
         bx, by = self._get_bed_pos()
         wx = int(round(bx - self.renderer.bed_anchor_px_x))
         wy = int(round(by - self.renderer.bed_anchor_px_y))
-        move_window_win32(
-            self.bed_hwnd, wx, wy, self.renderer.bed_win_w, self.renderer.bed_win_h, topmost=True
-        )
+        geom = (wx, wy, self.renderer.bed_win_w, self.renderer.bed_win_h)
+        if (not force) and geom == self._last_bed_geom:
+            return
+        self._last_bed_geom = geom
+        # Place bed atomically directly BELOW main cat window (never flashes over the cat!)
+        move_window_win32(self.bed_hwnd, *geom, insert_after=self.hwnd)
 
     def _render_bed_frame(self, now, force=False):
         squished = now < self.bed_squish_until
@@ -2499,12 +2516,14 @@ class VioletCatPet:
             self._current_bed_img = bimg
             self.bed_label.configure(image=bimg)
 
-    def _apply_window_geometry(self):
+    def _apply_window_geometry(self, force=False):
         wx = int(round(self.cat_x - self.renderer.foot_px_x))
         wy = int(round(self.cat_y - self.renderer.foot_px_y))
-        move_window_win32(
-            self.hwnd, wx, wy, self.renderer.win_w, self.renderer.win_h, topmost=True
-        )
+        geom = (wx, wy, self.renderer.win_w, self.renderer.win_h)
+        if (not force) and geom == self._last_cat_geom:
+            return
+        self._last_cat_geom = geom
+        move_window_win32(self.hwnd, *geom, insert_after=HWND_TOPMOST if force else None)
 
     def _render_current_frame(self):
         now = time.perf_counter()
@@ -2516,8 +2535,9 @@ class VioletCatPet:
         else:
             key, layers, flip = self._select_sprite(now)
             tk_img = self.renderer.render(key, layers, flip_x=flip, particles=self.particles)
-        self._current_tk_img = tk_img
-        self.label.configure(image=tk_img)
+        if tk_img is not self._current_tk_img:
+            self._current_tk_img = tk_img
+            self.label.configure(image=tk_img)
 
     def _tick(self):
         now = time.perf_counter()
@@ -2542,9 +2562,9 @@ class VioletCatPet:
             self.particles = [p for p in self.particles if p.update(dt)]
 
         if not self.hidden_for_minimize:
+            self._apply_window_geometry()
             self._apply_bed_geometry()
             self._render_bed_frame(now)
-            self._apply_window_geometry()
             self._render_current_frame()
 
         self.root.after(16, self._tick)  # ~60 FPS!
